@@ -1,3 +1,4 @@
+import { registerInboundActivity } from "./src/inbound-activity.js";
 import { defineChannelPluginEntry } from "./openclaw-sdk.js";
 import {
   relayChannelOpenclawPlugin,
@@ -15,5 +16,8 @@ export default defineChannelPluginEntry({
   description: "Relay-backed OpenClaw channel plugin.",
   plugin: relayChannelOpenclawPlugin,
   setRuntime: setRelayChannelOpenClawRuntime,
-  registerFull: registerSubscriptionGuard,
+  registerFull(api) {
+    registerInboundActivity(api);
+    registerSubscriptionGuard(api);
+  },
 });

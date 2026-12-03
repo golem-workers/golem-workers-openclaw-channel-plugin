@@ -394,3 +394,7 @@ Telegram and Relay must remain distinct.
 
 ### Subscription denial diagnostics
 Expired assigned OAuth credentials report `OPENAI_SUBSCRIPTIONS_EXPIRED`, not proof of provider quota exhaustion. Later hooks recheck the authored subscription route when they receive the guard's own `golem-subscription-denied` sentinel, preserving the primary admission failure instead of reporting a second `OPENAI_POOL_ROUTE_UNSUPPORTED`. Checks remain read-only and fail closed with no API-key/credits fallback.
+
+On managed agents the Telegram before-dispatch hook renews the backend inactivity
+clock before model preparation. It sends no message identifiers or content and
+does not consume the message. Deploy the backend receipt endpoint first.
