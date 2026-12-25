@@ -398,3 +398,26 @@ Expired assigned OAuth credentials report `OPENAI_SUBSCRIPTIONS_EXPIRED`, not pr
 On managed agents the Telegram before-dispatch hook renews the backend inactivity
 clock before model preparation. It sends no message identifiers or content and
 does not consume the message. Deploy the backend receipt endpoint first.
+
+### Native subscription usage observations (v1)
+
+With the modern subscription guard and conversation-access consent, the plugin
+observes OpenAI `llm_input` and `agent_end` across channels. A matching Relay opts
+in through `golem-subscription-windows-v1.json.enabled` in the OpenClaw state
+directory. Admission, provider selection, credentials and sessions are unchanged.
+The observer reads the running host's public session SDK, not a local copy of
+OpenClaw or an internal auth store.
+
+The single Gateway writer atomically replaces a mode-0600 journal
+`golem-subscription-windows-v1.json` (4096 entries; 48-hour horizon, pruned on
+write). Keys are SHA-256 of UTF-8 session ID, one NUL byte and run ID. Pending
+and uncertain entries carry only the key, start time and status. A successful,
+non-overlapping run with the same enabled managed profile and applied revision
+at both boundaries also records its profile ID, revision, model and end time.
+No text, raw session/run IDs, OAuth data or token counts are stored here.
+
+Relay joins these windows to individual Codex transcript events. This is
+SESSION_WINDOW evidence, not proof of provider dispatch or retry-level billing.
+Changing profiles between runs is supported. A change during a run, missing
+pin, interrupted observation, unsupported host or ambiguous attempt does not
+authorize guessing from pool membership. Old transcripts are not relabeled.

@@ -1,3 +1,4 @@
+import { registerNativeSubscriptionObserver } from "./subscription-observer.js";
 import { visitSubscriptionModelFallbacks } from "./subscription-model-fallbacks.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -115,6 +116,7 @@ export function registerSubscriptionGuard(api: OpenClawPluginApi): void {
       throw error;
     }
   };
+  if (!legacyHost) registerNativeSubscriptionObserver(api, { stateDir, readPool });
   const check = async (ctx: Context, allowCyberCandidate = false): Promise<"unmanaged" | "allowed" | "cyber" | "denied"> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
