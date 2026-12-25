@@ -6,15 +6,15 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import type { OpenClawPluginApi } from "../openclaw-sdk.js";
 
-type Pool = {
-  revision: number; phase: string; managedProfileIds?: string[];
-  members: { accountId: string; enabled: boolean; profileId: string }[];
-};
+import type { Pool } from "./subscription-guard.js";
+
 type Scope = { sessionKey: string; agentId: string; sessionId: string; runId: string };
-type Session = { sessionId?: string; authProfileOverride?: string; activeWriterRunId?: string };
+type Session = { sessionId?: string; authProfileOverride?: string; activeWriterRunId?: string; agentHarnessId?: string };
 type Options = {
   stateDir: string;
   readPool: () => Promise<Pool | null>;
+  readExclusiveRoute?: (pool: Pool, agentId: string, model: string) =>
+    Promise<{ profileId: string; stamp: number; clean: boolean } | undefined>;
   readSession?: (scope: Scope) => Promise<Session | undefined>;
 };
 const maxAge = 48 * 3600_000;
@@ -41,23 +41,29 @@ async function readSession({ agentId, sessionKey }: Scope): Promise<Session | un
   return sdk.getSessionEntryAsync({ agentId, sessionKey, readConsistency: "latest", env: process.env });
 }
 
-async function pin(opts: Options, scope: Scope) {
+async function pin(opts: Options, scope: Scope, model: string, exclusive = false) {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      readPin(opts, scope),
+      readPin(opts, scope, model, exclusive),
       new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2000); }),
     ]);
   } finally { clearTimeout(timer); }
 }
 
-async function readPin(opts: Options, scope: Scope) {
+async function readPin(opts: Options, scope: Scope, model: string, exclusive: boolean) {
   const pool = await opts.readPool();
   if (pool?.phase !== "applied") return;
   const entry = await (opts.readSession ?? readSession)(scope);
   if (!entry || entry.sessionId !== scope.sessionId ||
       (entry.activeWriterRunId && entry.activeWriterRunId !== scope.runId)) return;
   const profileId = entry.authProfileOverride;
+  if (profileId === undefined || exclusive) {
+    if (!opts.readExclusiveRoute || (entry.agentHarnessId && entry.agentHarnessId !== "codex")) return;
+    const route = await opts.readExclusiveRoute(pool, scope.agentId, model);
+    if (!route || (profileId !== undefined && profileId !== route.profileId)) return;
+    return { profileId: route.profileId, revision: pool.revision, route, harness: entry.agentHarnessId };
+  }
   if (!profileId || !pool.managedProfileIds?.includes(profileId)) return;
   const members = pool.members.filter(m => m.profileId === profileId);
   if (members.length !== 1 || !members[0].enabled || profileId !== "openai:golem-" + members[0].accountId) return;
@@ -106,6 +112,7 @@ export function registerNativeSubscriptionObserver(api: OpenClawPluginApi, opts:
   }
   type Run = {
     scope: Scope; model: string; startedAtMs: number; ambiguous: boolean;
+    sharedActivity: boolean; ending?: boolean; outputAt?: number; harness?: string;
     start: Promise<void>; before?: Awaited<ReturnType<typeof pin>>;
   };
   const runs = new Map<string, Run>();
@@ -118,37 +125,96 @@ export function registerNativeSubscriptionObserver(api: OpenClawPluginApi, opts:
     if (typeof runId !== "string" || !runId || typeof sessionId !== "string" || !sessionId) return;
     const startedAtMs = Date.now();
     const key = hash(sessionId, runId);
-    let ambiguous = false;
+    let ambiguous = false, sharedActivity = false;
     for (const [id, r] of runs) {
       if (startedAtMs - r.startedAtMs > maxRun) runs.delete(id);
-      else if (r.scope.sessionId === sessionId) r.ambiguous = ambiguous = true;
+      else {
+        if (r.scope.sessionId === sessionId) r.ambiguous = ambiguous = true;
+        if (event.provider === "openai") r.sharedActivity = sharedActivity = true;
+      }
     }
     if (!agentId || !sessionKey || event.provider !== "openai" || typeof model !== "string" ||
         !model || model.length > 200 || runs.size >= 256 || runs.has(key) ||
         (ctx.runId && ctx.runId !== runId) || (ctx.sessionId && ctx.sessionId !== sessionId)) return;
     const scope = { agentId, sessionKey, sessionId, runId };
     // Register before the first await: the host may dispatch hooks asynchronously.
-    const run: Run = { scope, model, startedAtMs, ambiguous, start: Promise.resolve() };
+    const run: Run = { scope, model, startedAtMs, ambiguous, sharedActivity, start: Promise.resolve() };
     runs.set(key, run);
     run.start = enabled().then(async on => {
       if (!on) return;
-      run.before = await pin(opts, scope);
+      run.before = await pin(opts, scope, model);
       if (run.before) await save({ key, startedAtMs, status: "pending" });
     }).catch(() => { console.warn("[relay-channel] subscription window start unavailable"); });
     return run.start;
   });
+
+  api.on?.("llm_output", (event, ctx) => {
+    if (!ctx.sessionId || !ctx.runId) return;
+    const run = runs.get(hash(ctx.sessionId, ctx.runId));
+    if (!run || !run.before?.route) return;
+    if (run.ending || run.outputAt || ctx.agentId !== run.scope.agentId || ctx.sessionKey !== run.scope.sessionKey ||
+        event.runId !== ctx.runId || event.sessionId !== ctx.sessionId ||
+        event.provider !== "openai" || event.model !== run.model ||
+        (event.harnessId !== undefined && event.harnessId !== "codex")) {
+      run.ambiguous = true;
+      return;
+    }
+    run.outputAt = Date.now();
+    run.harness = typeof event.harnessId === "string" ? event.harnessId : undefined;
+  });
+
+  // Codex records successful auth use *after* agent_end. Do not hold the
+  // hook open waiting for work the host can only do once the hook returns.
+  async function settleExclusive(key: string, run: Run) {
+    const { scope, model, startedAtMs, before, outputAt } = run;
+    const completedAtMs = Date.now();
+    let value: Receipt = { key, startedAtMs, status: "unknown" };
+    try {
+      if (!before?.route || !outputAt) return;
+      for (const delay of [100, 300, 800]) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (run.sharedActivity || run.ambiguous || !(await enabled())) return;
+        const last = await pin(opts, scope, model, true);
+        if (!last?.route || last.profileId !== before.profileId || last.revision !== before.revision ||
+            run.sharedActivity || run.ambiguous || Date.now() - completedAtMs > 3000) return;
+        if (last.route.stamp === before.route.stamp) continue;
+        if (last.route.clean && last.route.stamp > before.route.stamp &&
+            last.route.stamp >= outputAt && last.route.stamp <= Date.now() &&
+            (run.harness === "codex" || last.harness === "codex")) {
+          value = { key, startedAtMs, status: "settled", completedAtMs, model,
+            profileId: before.profileId, revision: before.revision };
+        }
+        return;
+      }
+    } finally {
+      if (runs.get(key) === run) {
+        runs.delete(key);
+        await save(value);
+      }
+    }
+  }
 
   api.on?.("agent_end", async (event, ctx) => {
     if (!ctx.sessionId || !ctx.runId) return;
     const key = hash(ctx.sessionId, ctx.runId);
     const run = runs.get(key);
     if (!run) return;
+    if (run.ending) { run.ambiguous = true; return; }
+    run.ending = true;
     const completedAtMs = Date.now();
     const { startedAtMs, model, scope } = run;
     // If even the first read did not complete before the end event, we
     // have no start observation. Never sample both boundaries retroactively.
     const first = run.before;
-    const after = first ? pin(opts, scope).catch(() => undefined) : undefined;
+    const ok = event.success === true && !event.error && !run.ambiguous &&
+      (!event.runId || event.runId === ctx.runId) && ctx.agentId === scope.agentId &&
+      ctx.sessionKey === scope.sessionKey && ctx.modelProviderId === "openai" && ctx.modelId === model &&
+      completedAtMs >= startedAtMs && completedAtMs - startedAtMs <= maxRun;
+    if (first?.route && ok && run.outputAt && !run.sharedActivity) {
+      void settleExclusive(key, run).catch(() => { console.warn("[relay-channel] subscription window settlement unavailable"); });
+      return;
+    }
+    const after = first && !first.route ? pin(opts, scope, model).catch(() => undefined) : undefined;
     const [, last] = await Promise.all([run.start, after]);
     if (runs.get(key) !== run) return;
     runs.delete(key);
@@ -156,12 +222,10 @@ export function registerNativeSubscriptionObserver(api: OpenClawPluginApi, opts:
       if (run.before) await save({ key, startedAtMs, status: "unknown" });
       return;
     }
-    const ok = event.success === true && !event.error && !run.ambiguous &&
-      (!event.runId || event.runId === ctx.runId) && ctx.agentId === scope.agentId &&
-      ctx.sessionKey === scope.sessionKey && ctx.modelProviderId === "openai" && ctx.modelId === model &&
-      last?.profileId === first.profileId && last.revision === first.revision &&
-      completedAtMs >= startedAtMs && completedAtMs - startedAtMs <= maxRun;
-    await save(ok ? { key, startedAtMs, status: "settled", completedAtMs, model, ...first }
+    const settled = ok && !run.ambiguous && !first.route && !last?.route &&
+      last?.profileId === first.profileId && last.revision === first.revision;
+    await save(settled ? { key, startedAtMs, status: "settled", completedAtMs, model,
+      profileId: first.profileId, revision: first.revision }
       : { key, startedAtMs, status: "unknown" });
   });
 }

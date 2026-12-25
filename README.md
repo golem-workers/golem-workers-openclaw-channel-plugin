@@ -402,11 +402,10 @@ does not consume the message. Deploy the backend receipt endpoint first.
 ### Native subscription usage observations (v1)
 
 With the modern subscription guard and conversation-access consent, the plugin
-observes OpenAI `llm_input` and `agent_end` across channels. A matching Relay opts
+observes OpenAI `llm_input`, `llm_output` and `agent_end` across channels. A matching Relay opts
 in through `golem-subscription-windows-v1.json.enabled` in the OpenClaw state
 directory. Admission, provider selection, credentials and sessions are unchanged.
-The observer reads the running host's public session SDK, not a local copy of
-OpenClaw or an internal auth store.
+The observer reads the host's public session and read-only model-auth APIs.
 
 The single Gateway writer atomically replaces a mode-0600 journal
 `golem-subscription-windows-v1.json` (4096 entries; 48-hour horizon, pruned on
@@ -418,6 +417,16 @@ No text, raw session/run IDs, OAuth data or token counts are stored here.
 
 Relay joins these windows to individual Codex transcript events. This is
 SESSION_WINDOW evidence, not proof of provider dispatch or retry-level billing.
-Changing profiles between runs is supported. A change during a run, missing
-pin, interrupted observation, unsupported host or ambiguous attempt does not
-authorize guessing from pool membership. Old transcripts are not relabeled.
+A stable, explicit managed profile at both boundaries supports switching
+between runs. For an initially unpinned session, only an exclusive route can
+qualify: one enabled managed account, one matching OpenAI credential in the
+runtime store and its order, the admitted primary ChatGPT route, a matching
+Codex output and a successful end. The observer rechecks the route, session
+and revision after the hook returns and requires a fresh clean usage update
+(lastUsed or inherited lastProbeAt) since the output. This timestamp can
+veto the observation; it never chooses among profiles. The bounded rechecks
+do not block the reply. Concurrent OpenAI runs invalidate this path.
+
+An unpinned multi-account run, a detected profile change, missing evidence,
+unsupported host or ambiguous attempt must not be assigned by pool order.
+Old transcripts are not relabeled.

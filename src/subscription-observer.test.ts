@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { OpenClawPluginApi } from "../openclaw-sdk.js";
+import type { Pool } from "./subscription-guard.js";
 import { registerNativeSubscriptionObserver } from "./subscription-observer.js";
 
 const a = "openai:golem-a", b = "openai:golem-b";
@@ -14,25 +15,31 @@ async function fixture(enabled = true) {
   const file = path.join(dir, "golem-subscription-windows-v1.json");
   if (enabled) await fs.writeFile(file + ".enabled", "1");
   const hooks = new Map<string, Parameters<NonNullable<OpenClawPluginApi["on"]>>[1]>();
-  const pool = {
+  const pool: Pool = {
+    version: 1,
     phase: "applied", revision: 1, managedProfileIds: [a, b],
     members: ["a", "b"].map(accountId => ({ accountId, profileId: "openai:golem-" + accountId, enabled: true })),
   };
-  const entry = { sessionId: "private-session", authProfileOverride: a, activeWriterRunId: "" };
+  const entry = { sessionId: "private-session", authProfileOverride: a as string | undefined, activeWriterRunId: "" };
   const readSession = vi.fn(async () => ({ ...entry }));
+  const route = { profileId: a, stamp: 10, clean: true };
+  const readExclusiveRoute = vi.fn(async () => pool.members.length === 1 ? { ...route } : undefined);
   const register = () => registerNativeSubscriptionObserver({
     runtime: {}, registerChannel: vi.fn(), on: (name, fn) => { hooks.set(name, fn); },
-  }, { stateDir: dir, readPool: async () => pool, readSession });
+  }, { stateDir: dir, readPool: async () => pool, readSession, readExclusiveRoute });
   register();
   const ctx = { sessionKey: "agent:main:telegram:private-chat", sessionId: entry.sessionId,
     modelProviderId: "openai", modelId: "test", agentId: "main" };
   const start = (runId: string, provider = "openai") => hooks.get("llm_input")!({
     sessionId: ctx.sessionId, runId, provider, model: "test", prompt: "private-input",
   }, { ...ctx, runId });
+  const output = (runId: string, harnessId = "codex") => hooks.get("llm_output")!({
+    sessionId: ctx.sessionId, runId, provider: "openai", model: "test", harnessId,
+  }, { ...ctx, runId });
   const end = (runId: string, success = true, modelId = "test") => hooks.get("agent_end")!(
     { success, messages: ["private-output"] }, { ...ctx, runId, modelId });
   const read = async () => JSON.parse(await fs.readFile(file, "utf8")) as {key: string; status: string; profileId?: string}[];
-  return { start, end, read, entry, pool, readSession, file, register };
+  return { start, output, end, read, entry, pool, readSession, readExclusiveRoute, file, register, route, ctx };
 }
 
 it("captures managed A/B/A windows for native turns and persists only hashed, bounded metadata", async () => {
@@ -95,6 +102,7 @@ it("does not read sessions with reporting off or for another provider", async ()
   await fs.writeFile(f.file + ".enabled", "1");
   await f.start("two", "other"); await f.end("two");
   expect(f.readSession).not.toHaveBeenCalled();
+  expect(f.readExclusiveRoute).not.toHaveBeenCalled();
   await expect(f.read()).rejects.toMatchObject({ code: "ENOENT" });
 });
 it("bounds a stalled session read and never retroactively credits the turn", async () => {
@@ -108,4 +116,77 @@ it("bounds a stalled session read and never retroactively credits the turn", asy
     await done;
     expect((await f.read()).map(w => w.status)).toEqual(["unknown"]);
   } finally { vi.useRealTimers(); }
+});
+
+it("waits for post-run use on an unpinned first Codex turn without blocking agent_end", async () => {
+  const f = await fixture();
+  f.entry.authProfileOverride = undefined;
+  f.pool.members.pop();
+  await f.start("first");
+  await f.output("first");
+  await f.end("first");
+  expect((await f.read())[0].status).toBe("pending");
+  // Some hosts publish the successful inherited credential use only
+  // after the first read following agent_end.
+  f.readExclusiveRoute.mockResolvedValueOnce({ ...f.route });
+  f.route.stamp = Date.now();
+  await vi.waitFor(async () => expect((await f.read())[0]).toMatchObject({
+    profileId: a, status: "settled", revision: 1, model: "test",
+  }));
+  expect(f.readExclusiveRoute).toHaveBeenCalledTimes(3);
+  expect(f.entry.authProfileOverride).toBeUndefined();
+});
+
+it("does not use a usage timestamp to select a profile from a pool", async () => {
+  const f = await fixture();
+  f.entry.authProfileOverride = undefined;
+  await f.start("multi");
+  await f.output("multi");
+  await f.end("multi");
+  await expect(f.read()).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each(["no output", "other harness", "duplicate output", "duplicate end", "stale", "unchanged",
+  "failed", "error", "future", "revision", "route", "profile", "overlap", "new activity"])(
+  "rejects an unpinned window: %s", async kind => {
+    const f = await fixture();
+    f.entry.authProfileOverride = undefined;
+    f.pool.members.pop();
+    const other = async () => {
+      f.ctx.sessionId = "other";
+      await f.start("other");
+      await f.end("other", false);
+      f.ctx.sessionId = f.entry.sessionId;
+    };
+    await f.start("first");
+    if (kind === "overlap") await other();
+    if (kind !== "no output") await f.output("first", kind === "other harness" ? "other" : "codex");
+    if (kind === "duplicate output") await f.output("first");
+    await f.end("first", kind !== "failed");
+    if (kind === "duplicate end") await f.end("first");
+    if (kind === "new activity") await other();
+    if (kind !== "unchanged") f.route.stamp = Date.now();
+    if (kind === "stale") f.route.stamp = 12;
+    if (kind === "future") f.route.stamp += 50000;
+    if (kind === "error") f.route.clean = false;
+    if (kind === "revision") f.pool.revision++;
+    if (kind === "route") f.route.profileId = b;
+    if (kind === "profile") f.entry.authProfileOverride = b;
+    await vi.waitFor(async () => {
+      expect((await f.read()).map(w => w.status)).toEqual(["unknown"]);
+    }, { timeout: 2500 });
+  });
+
+it("does not settle after the reporter opts out during a first turn", async () => {
+  const f = await fixture();
+  f.entry.authProfileOverride = undefined;
+  f.pool.members.pop();
+  await f.start("first");
+  await f.output("first");
+  await fs.rm(f.file + ".enabled");
+  f.route.stamp = Date.now();
+  await f.end("first");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  expect(f.readExclusiveRoute).toHaveBeenCalledTimes(1);
+  expect((await f.read())[0]).toMatchObject({ status: "pending" });
 });
