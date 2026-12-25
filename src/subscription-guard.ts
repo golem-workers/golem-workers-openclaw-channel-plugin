@@ -1,3 +1,4 @@
+import { registerNativeSubscriptionObserver } from "./subscription-observer.js";
 import { visitSubscriptionModelFallbacks } from "./subscription-model-fallbacks.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -13,9 +14,9 @@ const poolSchema = z.object({
   phase: z.enum(["pending", "applied", "exiting", "exited"]), members: z.array(memberSchema).max(32),
   managedProfileIds: z.array(z.string()).optional(),
 }).refine(pool => pool.phase !== "exited" || (pool.members.length === 0 && pool.managedProfileIds?.length === 0), { message: "OPENAI_POOL_INVALID" });
-type Pool = z.infer<typeof poolSchema>;
+export type Pool = z.infer<typeof poolSchema>;
 type Context = { agentId?: string; modelProviderId?: string; modelId?: string; trigger?: string };
-type Store = { profiles: Record<string, Record<string, unknown>>; usageStats?: Record<string, Record<string, unknown>> };
+type Store = { order?: Record<string, string[]>; profiles: Record<string, Record<string, unknown>>; usageStats?: Record<string, Record<string, unknown>> };
 type ModelAuth = {
   ensureAuthProfileStoreAsync?: (agentDir: string, options: Record<string, unknown>) => Promise<Store>;
   ensureAuthProfileStore?: (agentDir: string, options: Record<string, unknown>) => Store;
@@ -70,6 +71,26 @@ export function assertPoolAdmission(pool: Pool, store: Store, config: Record<str
   }
 }
 
+// A sole database assignment is not enough. For an unpinned session the
+// actual admitted route and local ordered credential store must agree. Never
+// use timestamps or profile order to choose between multiple accounts.
+export function exclusiveSubscriptionRoute(pool: Pool, store: Store, cfg: Record<string, unknown>, agentId: string, model: string) {
+  const members = pool.members.filter(m => m.enabled);
+  if (members.length !== 1 || pool.phase !== "applied") return;
+  const id = members[0].profileId;
+  const providers = ["openai", "openai-codex", "codex", "codex-cli"];
+  const profiles = Object.entries(store.profiles).filter(([, p]) => providers.includes(String(p.provider)));
+  if (profiles.length !== 1 || profiles[0][0] !== id || !pool.managedProfileIds?.includes(id) ||
+      store.order?.openai?.length !== 1 || store.order.openai[0] !== id) return;
+  const env = { ...process.env, ...record(cfg.env), ...record(record(cfg.env).vars) };
+  if (process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || env.OPENAI_API_KEY || env.CODEX_API_KEY) return;
+  assertPoolAdmission(pool, store, cfg, { agentId, modelProviderId: "openai", modelId: model }, Date.now(), true);
+  const stats = store.usageStats?.[id];
+  const stamp = stats?.lastUsed ?? stats?.lastProbeAt ?? 0;
+  if (typeof stamp !== "number" || !Number.isSafeInteger(stamp) || stamp < 0) return;
+  return { profileId: id, stamp, clean: stats?.errorCount === 0 };
+}
+
 /** Opt-in only: never inherit the host's implicit cyber escalation target. */
 export function explicitCyberFailoverTarget(config: Record<string, unknown>): string | undefined {
   const cyber = record(record(record(record(config.agents).defaults).embeddedAgent).cyberFailover);
@@ -115,6 +136,22 @@ export function registerSubscriptionGuard(api: OpenClawPluginApi): void {
       throw error;
     }
   };
+  function agentDirectory(cfg: Record<string, unknown>, id: string) {
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("OPENAI_POOL_AGENT_UNSUPPORTED");
+    const agents = record(cfg.agents);
+    const agent = (Array.isArray(agents.list) ? agents.list.map(record) : []).find(a => a.id === id) ?? record(record(agents.entries)[id]);
+    return runtime.agent?.resolveAgentDir(cfg, id) ?? (typeof agent.agentDir === "string" ? agent.agentDir : path.join(stateDir, "agents", id, "agent"));
+  }
+  if (!legacyHost) registerNativeSubscriptionObserver(api, {
+    stateDir, readPool,
+    readExclusiveRoute: async (pool, agentId, model) => {
+      const cfg = runtime.config?.current() ?? api.config ?? {};
+      const store = await runtime.modelAuth!.ensureAuthProfileStoreAsync!(agentDirectory(cfg, agentId), {
+        readOnly: true, syncExternalCli: false, allowKeychainPrompt: false, config: cfg,
+      });
+      return exclusiveSubscriptionRoute(pool, store, cfg, agentId, model);
+    },
+  });
   const check = async (ctx: Context, allowCyberCandidate = false): Promise<"unmanaged" | "allowed" | "cyber" | "denied"> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -124,11 +161,8 @@ export function registerSubscriptionGuard(api: OpenClawPluginApi): void {
           if (!pool || pool.phase === "exited") return "unmanaged" as const;
           if (pool.phase === "exiting") throw new Error("OPENAI_POOL_PENDING");
           const id = ctx.agentId ?? "main";
-          if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("OPENAI_POOL_AGENT_UNSUPPORTED");
           const cfg = runtime.config?.current() ?? api.config ?? {};
-          const agents = record(cfg.agents);
-          const agent = (Array.isArray(agents.list) ? agents.list.map(record) : []).find(a => a.id === id) ?? record(record(agents.entries)[id]);
-          const agentDir = runtime.agent?.resolveAgentDir(cfg, id) ?? (typeof agent.agentDir === "string" ? agent.agentDir : path.join(stateDir, "agents", id, "agent"));
+          const agentDir = agentDirectory(cfg, id);
           const cyberTarget = !legacyHost ? explicitCyberFailoverTarget(cfg) : undefined;
           // Without a hook-owned empty chain, authored general fallbacks would
           // also become active. Keep those forbidden in cyber-only mode.

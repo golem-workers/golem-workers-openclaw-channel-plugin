@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { assertNoConfiguredFallbacks, assertPoolAdmission, poolGuardStatePath, registerSubscriptionGuard } from "./subscription-guard.js";
+import { exclusiveSubscriptionRoute, assertNoConfiguredFallbacks, assertPoolAdmission, poolGuardStatePath, registerSubscriptionGuard } from "./subscription-guard.js";
 import type { OpenClawPluginApi } from "../openclaw-sdk.js";
 const now = 1800000000000;
 const pool = {version:1 as const,revision:1,phase:"applied" as const,members:[{accountId:"a",profileId:"openai:golem-a",enabled:true},{accountId:"b",profileId:"openai:golem-b",enabled:true}]};
@@ -192,5 +192,36 @@ describe("explicit cyber-only escalation", () => {
     const f=await fixture(true);await f.write(pool);enable(f);
     expect(await f.hooks.get("before_model_resolve")!({},{})).toEqual({fallbacksOverride:[]});
     expect(await f.hooks.get("before_agent_run")!({}, {modelProviderId:"openrouter",modelId:"moonshotai/kimi-k3.1-pro"})).toMatchObject({outcome:"block"});
+  });
+});
+
+describe("exclusive route observation", () => {
+  const id = "openai:golem-a";
+  const single = { ...pool, managedProfileIds: [id], members: [pool.members[0]] };
+  function local() {
+    return { order: { openai: [id] }, profiles: { [id]: { ...profile, expires: Date.now() + 60000 } },
+      usageStats: { [id]: { lastProbeAt: 123, errorCount: 0 } } };
+  }
+  it("only exposes the ordered, admitted credential's non-secret activity", () => {
+    const s = local();
+    const before = structuredClone(s);
+    expect(exclusiveSubscriptionRoute(single, s, config, "main", "model")).toEqual({
+      profileId: id, stamp: 123, clean: true,
+    });
+    expect(s).toEqual(before);
+    expect(() => exclusiveSubscriptionRoute(single, s, config, "main", "other")).toThrow("ROUTE_UNSUPPORTED");
+    s.profiles[id].expires = 10;
+    expect(() => exclusiveSubscriptionRoute(single, s, config, "main", "model")).toThrow("EXPIRED");
+  });
+  it("rejects extra accounts, API keys, missing order or unmanaged profiles", () => {
+    const s = local();
+    expect(exclusiveSubscriptionRoute({ ...single, members: pool.members }, s, config, "main", "model")).toBeUndefined();
+    expect(exclusiveSubscriptionRoute({ ...single, managedProfileIds: [] }, s, config, "main", "model")).toBeUndefined();
+    expect(exclusiveSubscriptionRoute(single, { ...s, order: {} }, config, "main", "model")).toBeUndefined();
+    expect(exclusiveSubscriptionRoute(single, s, { ...config, env: { CODEX_API_KEY: "test" } }, "main", "model")).toBeUndefined();
+    for (const other of [profile, { provider: "openai", type: "api_key" }, { provider: "codex", type: "token" }]) {
+      const profiles = { ...s.profiles, other };
+      expect(exclusiveSubscriptionRoute(single, { ...s, profiles }, config, "main", "model")).toBeUndefined();
+    }
   });
 });
